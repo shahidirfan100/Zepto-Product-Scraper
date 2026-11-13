@@ -37,10 +37,11 @@
     "proxyConfiguration": {
       "title": "Proxy configuration",
       "type": "object",
-      "description": "Route requests through Apify Proxy. An Indian residential proxy changes the delivery store used for prices and stock. Datacenter proxy IPs are often blocked by Zepto; use residential when a run is login-walled.",
+      "description": "Routes requests through Apify Proxy. The default uses Apify residential IPs of any country, which Zepto accepts and which set the delivery store used for prices and stock; residential traffic is billed by Apify. Set apifyProxyCountry to IN to prefer Indian exit IPs, or set useApifyProxy to false to run from the Actor's own IP, which is free but is often asked to log in by Zepto.",
       "editor": "proxy",
       "default": {
-        "useApifyProxy": false
+        "useApifyProxy": true,
+        "apifyProxyGroups": ["RESIDENTIAL"]
       }
     }
   },

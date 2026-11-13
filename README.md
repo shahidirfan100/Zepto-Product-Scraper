@@ -44,7 +44,7 @@ The full output table below lists every field the Actor can save.
 1. Open Zepto Product Scraper on Apify.
 2. Enter a product term in `query`, or paste a public Zepto search URL in `startUrl`.
 3. Set `results_wanted` for the number of rows and `max_pages` as a pagination cap.
-4. Leave `proxyConfiguration` off unless you need a specific exit IP. Residential IN is the reliable choice for Zepto; datacenter IPs are often blocked.
+4. Keep the default `proxyConfiguration`: it routes through Apify residential IPs, which Zepto accepts. It is billed by Apify per GB. Add `"apifyProxyCountry": "IN"` to prefer Indian exit IPs, or switch `useApifyProxy` off to run from the Actor IP for free; Zepto often asks those IPs to log in.
 5. Start the run and open the dataset preview.
 6. Download the results or connect the dataset to your next workflow.
 
@@ -52,11 +52,11 @@ If both search fields are filled, `query` wins and `startUrl` is ignored. If nei
 Actor runs the default search URL. A `startUrl` must contain a `query` parameter.
 
 Zepto resolves the delivery store from the request IP. If no store is serviceable, the Actor retries
-with a Bengaluru delivery location so the run can still return products. If the exit IP is
-login-walled and you did not configure a proxy, the Actor retries the session once with an Apify
-Indian residential proxy. A proxy that you configure yourself is used as-is; datacenter proxy IPs are
-often blocked, so residential is the reliable choice. The `store_id` field records which store
-supplied each row.
+with a Bengaluru delivery location so the run can still return products. Zepto also decides a login
+wall per exit IP, so a walled session is retried on a different IP: an Apify Proxy pool (the default)
+returns a new IP for each attempt, while the Actor falls back from its own IP to Apify Indian
+residential proxies when no proxy is configured. A fixed custom proxy URL is used as-is. The
+`store_id` field records which store supplied each row.
 
 ## Input Parameters
 
@@ -66,7 +66,7 @@ supplied each row.
 | `startUrl` | String | No | `https://www.zepto.com/search?query=Chocolate` | Public Zepto search URL. Its `query` parameter is used when `query` is empty. |
 | `results_wanted` | Integer | No | `20` | Maximum number of unique products to save. Minimum `1`. |
 | `max_pages` | Integer | No | `5` | Maximum number of result pages to read. Minimum `1`. |
-| `proxyConfiguration` | Object | No | `{"useApifyProxy": false}` | Optional proxy. Residential IN is the reliable choice; datacenter IPs are often blocked. |
+| `proxyConfiguration` | Object | No | `{"useApifyProxy": true, "apifyProxyGroups": ["RESIDENTIAL"]}` | Proxy for Zepto requests. The default uses residential IPs of any country (billed by Apify); set `apifyProxyCountry` to `IN` to prefer Indian exits. Set `useApifyProxy` to `false` to run from the Actor IP for free; Zepto often asks those IPs to log in. |
 
 ## Output Data
 
@@ -211,8 +211,9 @@ This is a real row from a `Chocolate` run. Values differ by product and store.
 - A rejected session is rebuilt and the page is retried before the fallback is used.
 - If the main search endpoint rejects a page, the Actor retries it through the older v3 endpoint.
 - If the main storefront asks for a login, the Actor switches to Zepto's lighter storefront and
-  continues. If both storefronts refuse and no proxy was configured, it retries once with an Apify
-  Indian residential proxy.
+  continues. If both storefronts refuse, it retries on a new exit IP: up to three Apify Proxy IPs for
+  the default residential configuration, or Apify residential proxies when no proxy is set.
+  Zepto decides the login wall per exit IP.
 
 ## Tips for best results
 
@@ -222,8 +223,8 @@ This is a real row from a `Chocolate` run. Values differ by product and store.
   above the number of pages you expect.
 - Keep `results_wanted` and `max_pages` consistent. A low page cap can stop the run before the
   result limit is reached.
-- Enable an Indian residential proxy when you need a store in India. The store affects prices,
-  stock, and delivery estimates.
+- Set `proxyConfiguration.apifyProxyCountry` to `IN` when you need an Indian store. The store affects
+  prices, stock, and delivery estimates.
 - Schedule repeat runs to compare price and availability changes.
 
 ## Limitations
@@ -236,8 +237,11 @@ This is a real row from a `Chocolate` run. Values differ by product and store.
 - Result counts depend on the query. A run can stop at `results_wanted`, `max_pages`, the end of the
   results, or a session failure, so fewer rows may be returned.
 - Zepto may ask an IP to log in before searching. The Actor tries the older v3 search endpoint, the
-  lighter storefront, and, when no proxy is configured, an Apify Indian residential proxy. If a
-  proxy you configured is blocked, switch it to residential; datacenter IPs are often rejected.
+  lighter storefront, and up to three exit IPs from the configured proxy pool (Apify residential by
+  default), or Apify residential proxies when no proxy is configured. When every exit IP is walled,
+  the run fails with the login message instead of returning an empty dataset.
+- Residential proxy traffic is billed by Apify. Set `proxyConfiguration.useApifyProxy` to `false` to
+  run from the Actor IP for free, at the cost of more login walls.
 - Prices are in INR and change between runs.
 
 ## Integrations and export formats
@@ -274,8 +278,8 @@ No. The Actor removes repeats when a product or store-level identifier is availa
 
 ### Why do prices differ between runs?
 
-Zepto prices depend on the delivery store it assigns to the request IP. Use an Indian proxy to keep
-the region stable, and compare rows by `store_id`.
+Zepto prices depend on the delivery store it assigns to the request IP. Pin `apifyProxyCountry` to `IN`
+to keep the region stable, and compare rows by `store_id`.
 
 ### Can I run this Actor on a schedule?
 

@@ -1,6 +1,6 @@
 # Zepto API Discovery
 
-Last verified: 2026-11-06.
+Last verified: 2026-11-13.
 
 Read this file before changing request code. It records what the live site actually does, which
 requests work, and how each failure looks. The actor is built around these facts, so guessing at
@@ -55,8 +55,10 @@ Desktop variant:
    requests with fresh signatures, and the actor reads those responses.
 9. If the captured endpoint rejects a page, retry that page through the older v3 POST endpoint with
    the same headers. This often works when the federator GET asks for a login.
-10. If every direct session attempt is login-walled and the caller did not configure a proxy, retry
-    session setup once with an Apify Indian residential proxy.
+10. A login wall follows the exit IP, so a walled session is retried on a new IP. With Apify Proxy
+    configured (the input default is residential, any country), each attempt calls `newUrl()` for a
+    fresh exit IP, up to three attempts. Without a proxy, the direct IP is followed by two Apify
+    residential proxy URLs. A fixed `proxyUrls` list cannot rotate and is used as-is.
 
 Lite variant:
 
@@ -97,6 +99,20 @@ Evidence from live testing on 2026-11-06:
 - The lite run used two different `store_id` values across pages, while desktop runs kept one. Prices
   can therefore mix stores on lite. Keep desktop first for consistent pricing and use lite as the
   recovery path.
+
+Evidence from live testing on 2026-11-13:
+
+- The `299 LOGIN_REQUIRED` wall is decided per exit IP, not per storefront or per browser. The same
+  desktop search URL returned `200` with 30 products from a residential IP while an Apify cloud run
+  was walled on both `zepto.com` and `lite.zeptonow.com` minutes earlier. Rotating the exit IP is
+  therefore the only recovery that changes the outcome; changing the storefront, user agent, or
+  location does not.
+- Setting a delivery location before the first search is not required from a non-India IP: the site
+  resolved a serviceable Bengaluru store (`storeServiceableResponse.serviceable: true`) and sent
+  `lms/api/v2/get_page` with `latitude=12.96902&longitude=77.75395` on its own.
+- A walled guest session holds no cookies worth replaying. `x-amzn-waf-action` was absent and the
+  search XHR answered `299`, so the v3 recovery has nothing to reuse unless `get_page` captured a
+  cookie first.
 
 ## Header requirements
 
@@ -158,7 +174,7 @@ connection resets.
 | Symptom | Meaning | Actor response |
 |---|---|---|
 | HTTP `202` with `x-amzn-waf-action: challenge` | WAF challenge on the request. The token is missing, expired, or bound to a different session. | Refresh the browser session, then retry the page. |
-| HTTP `299` with `{"error_code":"LOGIN_REQUIRED"}` | The guest session is not authenticated, expired, or the IP is being asked to log in. | Recover page 0 through the v3 POST endpoint. On setup, then try the other storefront variant. If no proxy is configured and both storefronts ask for login, retry once with an Apify Indian residential proxy. Mid-run, refresh the session. |
+| HTTP `299` with `{"error_code":"LOGIN_REQUIRED"}` | The guest session is not authenticated, expired, or the IP is being asked to log in. | Recover page 0 through the v3 POST endpoint. On setup, try the other storefront variant, then a new exit IP (up to three attempts with a rotating Apify Proxy pool, or two Apify residential URLs when no proxy is configured). Mid-run, refresh the session on a fresh exit IP. |
 | Search page renders products but no XHR is captured | The search microservice path changed (v3 -> federator) or the request was not XHR/fetch. | Detect the response by payload shape and `SEARCHED_PRODUCTS` widgets, not by URL. |
 | Replay returns `400` or `405` | Replay used the wrong HTTP method or sent a body to a GET endpoint. | Match the captured method and pagination style: GET query parameters or POST JSON body. Fall back to the v3 POST endpoint. |
 | HTTP `429`, empty body | Missing or invalid signature/CSRF headers, not simple rate limiting. | Refresh the session. |
@@ -169,29 +185,47 @@ connection resets.
 | HTTP `200` with no `layout` | Response shape changed or a partial body was returned. | Stop the structured path and use the rendered-page fallback. |
 | HTTP `200`, `pageProductCount: 0`, `totalProductCount: 0` | The query has no results. | Stop and fail with a clear message if nothing was saved. |
 | Page shows `Sit Tight` or `Coming Soon` | No serviceable store for the request IP. | Apply the Indian `user_position` location fallback, then try the lite variant. If both fail, fail with the store message. |
-| Page shows a CAPTCHA or access-denied page | Browser challenge escalation. | Try the other storefront, then the automatic Indian residential proxy fallback (when no proxy was configured). If it still fails, fail with a proxy hint. |
+| Page shows a CAPTCHA or access-denied page | Browser challenge escalation. | Try the other storefront, then the automatic residential proxy fallback (when no proxy was configured). If it still fails, fail with a proxy hint. |
+
+## Failure log
+
+- 2026-11-13: a cloud run was walled on the direct IP, on both storefronts, and again on the first
+  Apify Indian residential IP. The run was aborted after two minutes with no data. The wall follows
+  the exit IP, so the actor now retries on two residential proxy URLs before failing.
+- 2026-11-13, build 1.0.17: the same wall appeared on one cloud run and the lite storefront recovered
+  it in the same run (`saved=60`, three pages). The wall is per session, not permanent.
+- 2026-11-06, builds 1.0.12 and 1.0.15: 3 of 38 runs failed during session setup. Two were
+  `LOGIN_REQUIRED` on the direct IP for both storefronts; one was a datacenter proxy that never
+  rendered the storefront (`Search page returned no product data`). No run failed after a session had
+  been captured.
 
 ## Diagnostics when a run fails
 
-1. Read the run log for the first warning. `Session setup failed` means the browser never got a
-   usable page 0. `Page N rejected` means replay stopped working mid-run.
-   `No serviceable Zepto store for this IP; retrying with an Indian delivery location` is a normal
-   recovery step, not a failure. `Direct IP could not open a search session; retrying with an Apify
-   Indian residential proxy` is the last-resort IP fallback.
+1. Read the run log for the first warning. Only terminal errors and genuinely degraded conditions log
+   at `WARN`; recovery steps log at `DEBUG`, so set `APIFY_LOG_LEVEL=DEBUG` to see them. A `WARN`
+   `Session setup failed` or `Page N rejected` is real trouble. `No serviceable Zepto store for this
+   IP; retrying with an Indian delivery location`, `Direct IP could not open a search session;
+   retrying with an Apify residential proxy`, `Proxy exit N could not open a search session`
+   and `Residential exit N could not open a search session` are normal recovery/rotation steps.
 2. Check whether the failure is `299` (guest session) or `202`/`429` empty (WAF or headers). The log
-   records the HTTP status.
-3. Confirm the endpoint path still exists. The actor uses the URL it captured from the page, so a
+   records the HTTP status. `(same IP, no retry)` means the attempt was deterministic, so the actor
+   moved to the next storefront or the next exit IP instead of repeating it.
+3. If every route was login-walled, the run cannot recover: the wall follows the exit IP. Use a
+   residential proxy the actor can rotate (pin `apifyProxyCountry: IN` for an Indian store), or retry
+   later. A walled `299` also means the v3 recovery had nothing to replay; the log says
+   `v3 recovery skipped: the page wall left no captured cookie.`
+4. Confirm the endpoint path still exists. The actor uses the URL it captured from the page, so a
    path change inside the site is picked up automatically. A hardcoded path is only mentioned in
    docs. If the page renders products but no request is captured, compare the live network tab with
    the payload guard in `attachCaptureListeners`.
-4. Confirm the captured request method. Federator search is a GET with query parameters; the older
+5. Confirm the captured request method. Federator search is a GET with query parameters; the older
    v3 endpoint is a POST with a JSON body. Replaying one in the other shape returns `400`/`405`.
-5. Confirm the response still has `layout[].data.resolver.data.items[].productResponse`. If the
+6. Confirm the response still has `layout[].data.resolver.data.items[].productResponse`. If the
    widget nesting changed, the generic fallback still finds `product` + `productVariant` nodes, but
    inspect the payload before changing the extractor.
-6. Re-run the actor with `max_pages: 1` and `results_wanted: 5`. If that succeeds, the session
+7. Re-run the actor with `max_pages: 1` and `results_wanted: 5`. If that succeeds, the session
    works and the problem is pagination. If it fails, the problem is session setup.
-7. Check the input. `query` wins over `startUrl`. A `startUrl` without a `query` parameter falls back
+8. Check the input. `query` wins over `startUrl`. A `startUrl` without a `query` parameter falls back
    to the default search URL.
 
 ## Response shape
@@ -259,10 +293,12 @@ changed payload shape and stops descending once it matches a product node.
 - Prices, stock, and delivery estimates belong to the resolved store. The dataset records `store_id`
   so rows from different runs can be compared correctly.
 - An Indian residential proxy changes the store. With the location fallback, a proxy is optional for
-  getting data, but a residential proxy still gives the most accurate local pricing.
-- If the direct IP is login-walled and no proxy was configured, the actor retries session setup once
-  with an Apify Indian residential proxy. A proxy configured by the caller is used as-is.
-- Datacenter proxy IPs are often blocked by Zepto's WAF or login wall. Prefer residential IN when a
+  getting data, but an Indian residential proxy still gives the most accurate local pricing.
+- The input default routes through Apify residential proxies of any country, because Zepto's login
+  wall is per exit IP and datacenter IPs are walled more often. Pin `apifyProxyCountry: IN` for Indian
+  exits. Turning the proxy off is supported and free, but a direct run is more likely to hit
+  `LOGIN_REQUIRED`.
+- Datacenter proxy IPs are often blocked by Zepto's WAF or login wall. Prefer residential when a
   proxy is required.
 - There is no location input in the current contract. Adding one would require replicating the
   site's address flow, which is a separate project.

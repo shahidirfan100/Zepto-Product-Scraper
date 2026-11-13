@@ -1,6 +1,8 @@
 import { Actor, log } from 'apify';
 import { firefox } from 'playwright';
 
+import { buildSessionRoutes } from './session-routes.js';
+
 // When a run fails, read API_DISCOVERY.md before changing request code. It records the live session flow.
 const DEFAULT_SEARCH_URL = 'https://www.zepto.com/search?query=Chocolate';
 const HOMEPAGE_URL = 'https://www.zepto.com/';
@@ -623,7 +625,10 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
     const recoverViaV3 = async () => {
         const errorCapture = captures.find((entry) => entry.payload?.error_code && entry.headers?.cookie);
         const headerSource = errorCapture?.headers || storeHeaders;
-        if (!headerSource?.cookie) return undefined;
+        if (!headerSource?.cookie) {
+            log.debug('v3 recovery skipped: the page wall left no captured cookie.');
+            return undefined;
+        }
 
         const query = toUrl(searchUrl)?.searchParams.get('query');
         if (!query) return undefined;
@@ -656,7 +661,7 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
             const productCount = extractProducts(payload).length;
             if (productCount === 0) return undefined;
 
-            log.warning('Page 0 asked for login; recovered it through the v3 search endpoint.');
+            log.debug('Page 0 asked for login; recovered it through the v3 search endpoint.');
             return makeSession({
                 method,
                 endpoint,
@@ -702,7 +707,7 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
             await waitForStore(STORE_WAIT_MS);
 
             if (!storeServiceable && !usedLocation) {
-                log.warning('No serviceable Zepto store for this IP; retrying with an Indian delivery location.');
+                log.debug('No serviceable Zepto store for this IP; retrying with an Indian delivery location.');
                 usedLocation = FALLBACK_LOCATION;
                 await setLocationCookie(context, usedLocation);
                 storeSeen = false;
@@ -718,7 +723,7 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
 
             await sleep(HOME_SETTLE_MS);
         } else {
-            log.warning(`Could not open the ${variant} storefront; trying the search page directly.`);
+            log.debug(`Could not open the ${variant} storefront; trying the search page directly.`);
             if (!usedLocation) {
                 usedLocation = FALLBACK_LOCATION;
                 await setLocationCookie(context, usedLocation);
@@ -772,7 +777,7 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
                     return recovered;
                 }
                 throw createSessionError(
-                    'Zepto is asking this IP to log in before searching. Retry with an Indian residential proxy or a different exit IP.',
+                    'Zepto is asking this IP to log in before searching. Retry with a residential proxy or a different exit IP.',
                     'LOGIN_REQUIRED',
                 );
             }
@@ -780,7 +785,7 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
                 throw createSessionError('Zepto returned a challenge page instead of search results.', 'BLOCKED');
             }
             if (attempt === 1) {
-                log.warning('Search page returned no product data; retrying navigation once.');
+                log.debug('Search page returned no product data; retrying navigation once.');
                 await sleep(2000);
             } else if (UNSERVICEABLE_PATTERN.test(pageText)) {
                 throw createSessionError('Zepto has no serviceable store for this session.', 'UNSERVICEABLE');
@@ -795,9 +800,15 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
     }
 };
 
-const setupSessionWithRetry = async ({ searchUrl, query, proxyUrl, variants = SESSION_VARIANTS, location }) => {
+const setupSessionWithRetry = async ({
+    searchUrl,
+    query,
+    proxyUrl,
+    variants = SESSION_VARIANTS,
+    location,
+    deadline = Date.now() + SESSION_SETUP_BUDGET_MS,
+}) => {
     let lastError;
-    const deadline = Date.now() + SESSION_SETUP_BUDGET_MS;
 
     for (const variant of variants) {
         for (let attempt = 1; attempt <= MAX_SESSION_ATTEMPTS; attempt++) {
@@ -809,15 +820,16 @@ const setupSessionWithRetry = async ({ searchUrl, query, proxyUrl, variants = SE
             try {
                 const session = await captureSession({ searchUrl: variantUrl, proxyUrl, variant, location });
                 if (session.productCount === 0 && Number(session.payload?.totalProductCount) > 0) {
-                    log.warning(`Captured page 0 was empty on the ${variant} storefront; retrying session setup.`);
+                    log.debug(`Captured page 0 was empty on the ${variant} storefront; retrying session setup.`);
                     await closeSession(session);
                     continue;
                 }
                 return session;
             } catch (error) {
                 lastError = error;
-                log.warning(
-                    `Session setup failed on the ${variant} storefront (attempt ${attempt}/${MAX_SESSION_ATTEMPTS}): ${shortError(error)}`,
+                const noRetry = DETERMINISTIC_SESSION_ERRORS.has(error?.code) ? ' (same IP, no retry)' : '';
+                log.debug(
+                    `Session setup failed on the ${variant} storefront (attempt ${attempt}/${MAX_SESSION_ATTEMPTS})${noRetry}: ${shortError(error)}`,
                 );
                 if (DETERMINISTIC_SESSION_ERRORS.has(error?.code)) break;
                 if (attempt < MAX_SESSION_ATTEMPTS) await sleep(backoffDelay(attempt, 1200));
@@ -863,25 +875,29 @@ const buildPageRequest = ({ state, query, pageNumber }) => {
 };
 
 class RunState {
-    constructor({ proxyUrl, resultsWanted }) {
+    constructor({ proxy, resultsWanted }) {
         this.session = undefined;
-        this.proxyUrl = proxyUrl;
+        this.proxy = proxy;
         this.resultsWanted = resultsWanted;
         this.seenIds = new Set();
         this.totalSaved = 0;
         this.pagesProcessed = 0;
         this.browserPages = new Set();
         this.useV3 = false;
-        this.usedFallbackProxy = false;
+        this.usedResidential = false;
+        this.proxyRotated = false;
     }
 
     enableV3() {
         this.useV3 = true;
     }
 
-    useFallbackProxy(proxyUrl) {
-        this.proxyUrl = proxyUrl;
-        this.usedFallbackProxy = true;
+    markResidential() {
+        this.usedResidential = true;
+    }
+
+    markRotated() {
+        this.proxyRotated = true;
     }
 
     replaceSession(session) {
@@ -964,7 +980,7 @@ const requestPage = async ({ state, query, pageNumber }) => {
     const v3Request = buildV3Request({ session: state.session, query, pageNumber });
     if (v3Request.url === pageRequest.url && v3Request.method === pageRequest.method) return result;
 
-    log.warning(`Primary search endpoint rejected page ${pageNumber} (${result.kind}); trying the v3 endpoint.`);
+    log.debug(`Primary search endpoint rejected page ${pageNumber} (${result.kind}); trying the v3 endpoint.`);
     const v3Result = await sendPageRequest({ state, request: v3Request, pageNumber });
     if (v3Result.kind !== 'ok') return result;
 
@@ -974,51 +990,88 @@ const requestPage = async ({ state, query, pageNumber }) => {
 };
 
 // Last-resort IP change when the direct connection is login-walled. Only used when the
-// caller did not configure a proxy. The account must have Indian residential access.
-const resolveFallbackProxyUrl = async () => {
+// caller did not configure a proxy. The account must have residential proxy access.
+let residentialProxyConfiguration;
+const nextResidentialProxyUrl = async () => {
     try {
-        const proxyConfiguration = await Actor.createProxyConfiguration({
-            useApifyProxy: true,
-            apifyProxyGroups: ['RESIDENTIAL'],
-            apifyProxyCountry: 'IN',
-        });
-        return proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
+        residentialProxyConfiguration =
+            residentialProxyConfiguration ||
+            (await Actor.createProxyConfiguration({
+                useApifyProxy: true,
+                apifyProxyGroups: ['RESIDENTIAL'],
+            }));
+        return residentialProxyConfiguration ? await residentialProxyConfiguration.newUrl() : undefined;
     } catch (error) {
-        log.warning(`Residential proxy fallback unavailable: ${shortError(error)}`);
+        log.warning(`Residential proxy unavailable: ${shortError(error)}`);
         return undefined;
     }
 };
 
-const refreshSession = async ({ state, searchUrl, query }) => {
-    log.warning('Search session was rejected; starting a fresh browser session.');
-    const preferred = state.session?.variant === 'lite' ? ['lite', 'desktop'] : SESSION_VARIANTS;
-    const startSession = (sessionProxyUrl) =>
-        setupSessionWithRetry({
-            searchUrl,
-            query,
-            proxyUrl: sessionProxyUrl,
-            variants: preferred,
-            location: state.session?.location,
-        });
+const openSession = async ({
+    searchUrl,
+    query,
+    variants = SESSION_VARIANTS,
+    location,
+    callerProxy,
+    skipDirect = false,
+}) => {
+    const deadline = Date.now() + SESSION_SETUP_BUDGET_MS;
+    const routes = buildSessionRoutes({
+        hasProxy: Boolean(callerProxy),
+        rotatableProxy: Boolean(callerProxy?.rotatable),
+        skipDirect,
+    });
+    let lastError;
 
-    let session;
-    try {
-        session = await startSession(state.proxyUrl);
-    } catch (error) {
-        if (state.proxyUrl) throw error;
+    for (const route of routes) {
+        if (Date.now() >= deadline) break;
 
-        const fallbackProxyUrl = await resolveFallbackProxyUrl();
-        if (!fallbackProxyUrl) throw error;
+        let proxyUrl;
+        if (route.kind === 'proxy') {
+            proxyUrl = await callerProxy.nextUrl();
+            if (!proxyUrl) break;
+            if (route.attempt > 1)
+                log.debug(`Proxy exit ${route.attempt - 1} could not open a search session; retrying with a fresh proxy IP.`);
+        }
+        if (route.kind === 'residential') {
+            proxyUrl = await nextResidentialProxyUrl();
+            if (!proxyUrl) break;
+            log.debug(
+                route.attempt === 1
+                    ? 'Direct IP could not open a search session; retrying with an Apify residential proxy.'
+                    : `Residential exit ${route.attempt - 1} could not open a search session; retrying with a fresh residential IP.`,
+            );
+        }
 
-        log.warning('Session refresh failed; retrying with an Apify Indian residential proxy.');
-        state.useFallbackProxy(fallbackProxyUrl);
-        session = await startSession(fallbackProxyUrl);
+        try {
+            const session = await setupSessionWithRetry({ searchUrl, query, proxyUrl, variants, location, deadline });
+            return { session, residential: route.kind === 'residential', rotated: route.attempt > 1 };
+        } catch (error) {
+            lastError = error;
+        }
     }
 
+    throw lastError || new Error('Could not establish a Zepto search session.');
+};
+
+const refreshSession = async ({ state, searchUrl, query }) => {
+    log.debug('Search session was rejected; starting a fresh browser session.');
+    const preferred = state.session?.variant === 'lite' ? ['lite', 'desktop'] : SESSION_VARIANTS;
+    const opened = await openSession({
+        searchUrl,
+        query,
+        variants: preferred,
+        location: state.session?.location,
+        callerProxy: state.proxy,
+        skipDirect: state.usedResidential,
+    });
+
+    if (opened.residential) state.markResidential();
+    if (opened.rotated) state.markRotated();
     await closeSession(state.session);
-    state.replaceSession(session);
-    log.info(`Fresh session ready via the ${session.variant} storefront (store: ${session.storeId || 'unknown'}).`);
-    return session;
+    state.replaceSession(opened.session);
+    log.info(`Fresh session ready via the ${opened.session.variant} storefront (store: ${opened.session.storeId || 'unknown'}).`);
+    return opened.session;
 };
 
 const emitProducts = async ({ state, payload, pageNumber, query }) => {
@@ -1063,7 +1116,7 @@ const fetchPageWithRecovery = async ({ state, query, pageNumber, searchUrl }) =>
                 lastKind = 'blocked';
                 if (refreshes >= MAX_SESSION_REFRESHES) return result;
                 refreshes++;
-                log.warning(
+                log.debug(
                     `Page ${pageNumber} rejected (HTTP ${result.status}); refreshing session (${refreshes}/${MAX_SESSION_REFRESHES}).`,
                 );
                 await refreshSession({ state, searchUrl, query });
@@ -1089,7 +1142,7 @@ const fetchPageWithRecovery = async ({ state, query, pageNumber, searchUrl }) =>
                 if (refreshes < MAX_SESSION_REFRESHES) {
                     refreshes++;
                     transientAttempts = 0;
-                    log.warning(
+                    log.debug(
                         `Page ${pageNumber} could not be fetched; refreshing the browser session (${refreshes}/${MAX_SESSION_REFRESHES}).`,
                     );
                     try {
@@ -1165,13 +1218,23 @@ const collectViaBrowser = async ({ state, query, maxPages }) => {
     return { emitted, reachedEnd };
 };
 
-const resolveProxyUrl = async (proxyConfig) => {
+const createProxySource = async (proxyConfig) => {
     const shouldUseApifyProxy = Boolean(proxyConfig?.useApifyProxy);
     const hasCustomUrls = Array.isArray(proxyConfig?.proxyUrls) && proxyConfig.proxyUrls.length > 0;
     if (!shouldUseApifyProxy && !hasCustomUrls) return undefined;
 
-    const proxyConfiguration = await Actor.createProxyConfiguration(proxyConfig);
-    return proxyConfiguration ? proxyConfiguration.newUrl() : undefined;
+    try {
+        const configuration = await Actor.createProxyConfiguration(proxyConfig);
+        if (!configuration) return undefined;
+        return {
+            // Apify Proxy returns a new exit IP per newUrl(); fixed proxy URLs cannot.
+            rotatable: shouldUseApifyProxy,
+            nextUrl: () => configuration.newUrl(),
+        };
+    } catch (error) {
+        log.warning(`Proxy could not be configured; continuing without a proxy. ${shortError(error)}`);
+        return undefined;
+    }
 };
 
 await Actor.init();
@@ -1192,35 +1255,22 @@ try {
     const resultsWanted = parsePositiveInt(resultsWantedInput, DEFAULT_RESULTS_WANTED);
     const maxPages = parsePositiveInt(maxPagesInput, DEFAULT_MAX_PAGES);
     const { searchQuery, searchUrl } = resolveSearchContext({ query, startUrl });
-    const proxyUrl = await resolveProxyUrl(proxyConfig);
+    const proxy = await createProxySource(proxyConfig);
 
     log.info(
-        `Start run | query="${searchQuery}" | results=${resultsWanted} | max_pages=${maxPages} | proxy=${proxyUrl ? 'on' : 'off'}`,
+        `Start run | query="${searchQuery}" | results=${resultsWanted} | max_pages=${maxPages} | proxy=${proxy ? 'on' : 'off'}`,
     );
 
-    const state = new RunState({ proxyUrl, resultsWanted });
+    const state = new RunState({ proxy, resultsWanted });
     runState = state;
 
-    const startSession = (sessionProxyUrl) =>
-        setupSessionWithRetry({ searchUrl, query: searchQuery, proxyUrl: sessionProxyUrl });
-
-    try {
-        state.session = await startSession(proxyUrl);
-    } catch (error) {
-        if (proxyUrl) throw error;
-
-        const fallbackProxyUrl = await resolveFallbackProxyUrl();
-        if (!fallbackProxyUrl) throw error;
-
-        log.warning(
-            'Direct IP could not open a search session; retrying with an Apify Indian residential proxy.',
-        );
-        state.useFallbackProxy(fallbackProxyUrl);
-        state.session = await startSession(fallbackProxyUrl);
-    }
+    const opened = await openSession({ searchUrl, query: searchQuery, callerProxy: proxy });
+    if (opened.residential) state.markResidential();
+    if (opened.rotated) state.markRotated();
+    state.session = opened.session;
 
     log.info(
-        `Search session ready via the ${state.session.variant} storefront (page 0: ${state.session.productCount} product(s), store: ${state.session.storeId || 'unknown'}${state.proxyUrl && !proxyUrl ? ', residential proxy fallback' : ''}).`,
+        `Search session ready via the ${state.session.variant} storefront (page 0: ${state.session.productCount} product(s), store: ${state.session.storeId || 'unknown'}${state.usedResidential ? ', residential proxy fallback' : ''}).`,
     );
 
     let stopReason = 'completed';
@@ -1244,7 +1294,7 @@ try {
             const result = await fetchPageWithRecovery({ state, query: searchQuery, pageNumber: nextPage, searchUrl });
 
             if (result.kind !== 'ok') {
-                log.warning(
+                log.debug(
                     `Structured request path unavailable (${result.kind}); continuing with browser pagination.`,
                 );
                 stopReason = 'browser_fallback';
@@ -1301,12 +1351,11 @@ try {
 } catch (error) {
     exitCode = 1;
     let safeMessage = shortError(error).replace(/https?:\/\/\S+/gi, '[redacted]');
-    if (runState?.usedFallbackProxy) {
+    if (runState?.proxy) {
+        safeMessage += ` The proxy could not open Zepto${runState.proxyRotated ? ' on any exit IP it returned' : ''}. Retry later or try a different proxy configuration.`;
+    } else if (runState?.usedResidential) {
         safeMessage +=
-            ' The direct IP and the residential proxy fallback both failed. Retry later or use a different proxy.';
-    } else if (runState?.proxyUrl) {
-        safeMessage +=
-            ' The configured proxy could not open Zepto. Datacenter proxy IPs are often blocked; try an Indian residential proxy or no proxy.';
+            ' The direct IP and each residential IP the actor tried were login-walled. Retry later or use a different proxy.';
     }
     log.error(`Actor failed: ${safeMessage}`);
 } finally {
