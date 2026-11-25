@@ -1,4 +1,13 @@
-export const MAX_EXIT_ATTEMPTS = 3;
+export const MAX_EXIT_ATTEMPTS = 4;
+
+// Zepto answers these per exit IP, so the storefront and user agent cannot recover them.
+export const isWallError = (code) => code === 'LOGIN_REQUIRED' || code === 'BLOCKED';
+
+// A walled IP can render the login or challenge page without firing a search XHR.
+export const isWallText = (text) =>
+    /please login to continue|verify you are human|captcha|access denied|forbidden|http error 429|request blocked/i.test(
+        text || '',
+    );
 
 const residentialRoutes = (count) =>
     Array.from({ length: count }, (_, index) => ({ kind: 'residential', attempt: index + 1 }));

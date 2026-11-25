@@ -1,6 +1,6 @@
 # Zepto API Discovery
 
-Last verified: 2026-11-13.
+Last verified: 2026-11-25.
 
 Read this file before changing request code. It records what the live site actually does, which
 requests work, and how each failure looks. The actor is built around these facts, so guessing at
@@ -24,7 +24,8 @@ new endpoints or headers usually makes reliability worse.
   browser obtains both, then the page's own `fetch` replays the request.
 
 Both storefronts return the same payload shape and field set. The desktop host is tried first. The
-lite host is the fallback when the desktop session demands a login.
+lite host is the fallback when the desktop session fails without a login wall, because a wall follows
+the exit IP.
 
 ## Why this source
 
@@ -39,39 +40,40 @@ lite host is the fallback when the desktop session demands a login.
 Desktop variant:
 
 1. Launch Firefox headless with the configured proxy.
-2. Open `https://www.zepto.com/`. This solves the AWS WAF challenge and sets the `aws-waf-token`
-   cookie. The site also resolves a delivery store from the request IP and sends
-   `lms/api/v2/get_page` with the store coordinates.
-3. Wait for that store call and let the guest session settle. Without this wait, the first search
-   request can answer `299 LOGIN_REQUIRED`.
-4. If the IP resolves no serviceable store, set the `user_position` cookie to the fallback Indian
-   location and reload. The store is then resolved from those coordinates instead of the exit IP.
-5. Open the search URL. The page fires the real search XHR (federator GET or older v3 POST).
-6. Capture the XHR URL, HTTP method, request headers, request body, and page 0 JSON. The capture is
-   identified by the payload shape and `SEARCHED_PRODUCTS` widgets, not by a hardcoded path.
-7. Keep the browser open and replay page 1..N with the page's own `fetch`, using the captured
+2. Open the search URL directly. The search page solves the AWS WAF challenge, sets the
+   `aws-waf-token` cookie, and resolves a delivery store from the request IP. The homepage warm-up
+   was removed on 2026-11-25: a cold search page produced the same session in 8.9 to 22.4 seconds
+   across two runs and never needed the extra navigation.
+3. If the page shows an unserviceable store, set the `user_position` cookie to the fallback Indian
+   location and load the search page once more. The store is then resolved from those coordinates.
+4. Capture the search XHR URL, HTTP method, request headers, request body, and page 0 JSON. The
+   capture is identified by the payload shape and `SEARCHED_PRODUCTS` widgets, not by a hardcoded
+   path.
+5. Keep the browser open and replay page 1..N with the page's own `fetch`, using the captured
    headers and the same HTTP method and pagination style.
-8. If replay is rejected or unusable, scroll the open page. The site then fires its own page
+6. If replay is rejected or unusable, scroll the open page. The site then fires its own page
    requests with fresh signatures, and the actor reads those responses.
-9. If the captured endpoint rejects a page, retry that page through the older v3 POST endpoint with
+7. If the captured endpoint rejects a page, retry that page through the older v3 POST endpoint with
    the same headers. This often works when the federator GET asks for a login.
-10. A login wall follows the exit IP, so a walled session is retried on a new IP. With Apify Proxy
-    configured (the input default is residential, any country), each attempt calls `newUrl()` for a
-    fresh exit IP, up to three attempts. Without a proxy, the direct IP is followed by two Apify
-    residential proxy URLs. A fixed `proxyUrls` list cannot rotate and is used as-is.
+8. A login wall follows the exit IP. On a wall the actor does not try the other storefront on the
+   same IP; it moves straight to a new exit IP. With Apify Proxy configured (the input default is
+   residential, any country), each attempt calls `newUrl()` for a fresh exit IP, up to four attempts.
+   Without a proxy, the direct IP is followed by three Apify residential proxy URLs. A fixed
+   `proxyUrls` list cannot rotate and is used as-is.
 
 Lite variant:
 
 1. Launch Firefox with a mobile Safari user agent and a 390x844 viewport.
-2. Open `https://lite.zeptonow.com/`, then `https://lite.zeptonow.com/search?query=...`.
+2. Open `https://lite.zeptonow.com/search?query=...`.
 3. The lite page sets its own guest session and store cookies. The search XHR goes to
    `bff-gateway.zeptonow.com` and returns the same `layout` payload.
 4. Capture and replay the same way.
 
-The actor tries the desktop variant first, then the lite variant. The same storefront is retried only
-for transient failures; `LOGIN_REQUIRED`, `BLOCKED`, and `UNSERVICEABLE` move straight to the other
-variant because the IP and location did not change. If the current session later expires, the refresh
-keeps the variant and location that were working.
+The actor tries the desktop variant first, then the lite variant. A login wall skips the other
+storefront because the wall follows the exit IP, so the actor moves to a new IP instead. The lite
+variant is used when the desktop variant fails without a wall (no serviceable store, or no product
+data). If the current session later expires, the refresh keeps the variant and location that were
+working.
 
 ## Storefront variants
 
@@ -174,7 +176,7 @@ connection resets.
 | Symptom | Meaning | Actor response |
 |---|---|---|
 | HTTP `202` with `x-amzn-waf-action: challenge` | WAF challenge on the request. The token is missing, expired, or bound to a different session. | Refresh the browser session, then retry the page. |
-| HTTP `299` with `{"error_code":"LOGIN_REQUIRED"}` | The guest session is not authenticated, expired, or the IP is being asked to log in. | Recover page 0 through the v3 POST endpoint. On setup, try the other storefront variant, then a new exit IP (up to three attempts with a rotating Apify Proxy pool, or two Apify residential URLs when no proxy is configured). Mid-run, refresh the session on a fresh exit IP. |
+| HTTP `299` with `{"error_code":"LOGIN_REQUIRED"}` | The guest session is not authenticated, expired, or the IP is being asked to log in. | Recover page 0 through the v3 POST endpoint. On setup, move straight to a new exit IP (up to four attempts with a rotating Apify Proxy pool, or three Apify residential URLs when no proxy is configured); the other storefront is not tried on a walled IP. Mid-run, refresh the session on a fresh exit IP. |
 | Search page renders products but no XHR is captured | The search microservice path changed (v3 -> federator) or the request was not XHR/fetch. | Detect the response by payload shape and `SEARCHED_PRODUCTS` widgets, not by URL. |
 | Replay returns `400` or `405` | Replay used the wrong HTTP method or sent a body to a GET endpoint. | Match the captured method and pagination style: GET query parameters or POST JSON body. Fall back to the v3 POST endpoint. |
 | HTTP `429`, empty body | Missing or invalid signature/CSRF headers, not simple rate limiting. | Refresh the session. |
@@ -189,6 +191,18 @@ connection resets.
 
 ## Failure log
 
+- 2026-11-25, build 1.0.21: five cloud runs with the default input and the default Apify residential
+  proxy all succeeded on the desktop storefront with 20 products each. Session setup took 20.6 to
+  32.8 s, down from 35 s before the homepage warm-up was removed. No run hit a login wall, so the
+  four-exit rotation was not exercised in this batch. First test run: `4G4cnZwx18UvbFbCX`.
+- 2026-11-25: a cold search page with no homepage warm-up returned the federator GET with 30
+  products. Two runs captured the session 8.9 s and 22.4 s after navigation. Replay returned 30
+  products per page for pages 1 to 5 at 1.0 to 1.7 s per page, and page 5 still returned 200 after a
+  90 s pause. Setup is the flaky part, not pagination or session lifetime. The homepage warm-up was
+  removed, the capture wait was raised from 12 s to 20 s, and the session budget from 120 s to 180 s.
+- 2026-11-25: a walled IP cost two browser launches because the actor also tried the lite storefront
+  on the same walled IP, and the 120 s budget ran out after about two IPs. A wall now skips the other
+  storefront and moves to a new exit IP, and the route list has four attempts instead of three.
 - 2026-11-13: a cloud run was walled on the direct IP, on both storefronts, and again on the first
   Apify Indian residential IP. The run was aborted after two minutes with no data. The wall follows
   the exit IP, so the actor now retries on two residential proxy URLs before failing.
@@ -205,11 +219,13 @@ connection resets.
    at `WARN`; recovery steps log at `DEBUG`, so set `APIFY_LOG_LEVEL=DEBUG` to see them. A `WARN`
    `Session setup failed` or `Page N rejected` is real trouble. `No serviceable Zepto store for this
    IP; retrying with an Indian delivery location`, `Direct IP could not open a search session;
-   retrying with an Apify residential proxy`, `Proxy exit N could not open a search session`
-   and `Residential exit N could not open a search session` are normal recovery/rotation steps.
+   retrying with an Apify residential proxy`, `Proxy exit N could not open a search session`,
+   `Residential exit N could not open a search session`, and `login walled IP, trying a new exit IP`
+   are normal recovery/rotation steps.
 2. Check whether the failure is `299` (guest session) or `202`/`429` empty (WAF or headers). The log
    records the HTTP status. `(same IP, no retry)` means the attempt was deterministic, so the actor
-   moved to the next storefront or the next exit IP instead of repeating it.
+   moved to the next storefront or the next exit IP instead of repeating it. A `login walled IP`
+   line means the actor skipped the other storefront and rotated the exit IP.
 3. If every route was login-walled, the run cannot recover: the wall follows the exit IP. Use a
    residential proxy the actor can rotate (pin `apifyProxyCountry: IN` for an Indian store), or retry
    later. A walled `299` also means the v3 recovery had nothing to replay; the log says
@@ -272,10 +288,11 @@ changed payload shape and stops descending once it matches a product node.
 
 ## Session lifetime and pacing
 
-- The WAF token and session headers lasted minutes in testing, not hours. A run that finishes in
-  under about two minutes usually needs one session.
-- The captured session is short lived. A long run may need a session refresh; the actor does that
-  automatically.
+- The WAF token and session headers lasted at least 90 seconds in testing (2026-11-25: page 5 still
+  returned 200 after a 90 s pause), not hours. A run that finishes in under about two minutes
+  usually needs one session.
+- The captured session can still expire mid-run. A long run may need a session refresh; the actor
+  does that automatically.
 - The actor does not slow successful requests. Backoff is limited to retries.
 - Each run reuses one proxy URL for both the browser and its fetches so the store and IP stay
   consistent. A mid-run proxy rotation would change prices and availability.
@@ -285,8 +302,9 @@ changed payload shape and stops descending once it matches a product node.
 - The delivery store normally comes from Zepto's IP geolocation. Datacenter and non-India IPs often
   resolve no serviceable store.
 - When no store is serviceable, the actor sets the `user_position` cookie to
-  `{"latitude":12.96902,"longitude":77.75395}` (Bengaluru) and reloads. The cookie is set before
-  navigation on later attempts and applies to both `zepto.com` and `zeptonow.com`.
+  `{"latitude":12.96902,"longitude":77.75395}` (Bengaluru) and reloads the search page. The
+  unserviceable state is detected from the page text, so no homepage visit is needed. The cookie is
+  set before navigation on later attempts and applies to both `zepto.com` and `zeptonow.com`.
 - This fallback is used only after the natural IP attempt fails, so a run from a good Indian IP
   keeps its own store. When the fallback is used, the log says
   `No serviceable Zepto store for this IP; retrying with an Indian delivery location`.

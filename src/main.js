@@ -1,13 +1,11 @@
 import { Actor, log } from 'apify';
 import { firefox } from 'playwright';
 
-import { buildSessionRoutes } from './session-routes.js';
+import { buildSessionRoutes, isWallError, isWallText } from './session-routes.js';
 
 // When a run fails, read API_DISCOVERY.md before changing request code. It records the live session flow.
 const DEFAULT_SEARCH_URL = 'https://www.zepto.com/search?query=Chocolate';
-const HOMEPAGE_URL = 'https://www.zepto.com/';
 const LITE_SEARCH_URL = 'https://lite.zeptonow.com/search';
-const LITE_HOMEPAGE_URL = 'https://lite.zeptonow.com/';
 const LITE_USER_AGENT =
     'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1';
 const DESKTOP_USER_AGENT =
@@ -30,15 +28,14 @@ const BLOCKED_URL_PARTS = [
 ];
 
 const NAVIGATION_TIMEOUT_MS = 30000;
-const CAPTURE_WAIT_MS = 12000;
+// The search XHR can arrive 20 s after navigation on a slow proxy exit.
+const CAPTURE_WAIT_MS = 20000;
 const CAPTURE_POLL_MS = 250;
-const HOME_SETTLE_MS = 2000;
-const STORE_WAIT_MS = 6000;
 const MAX_SESSION_REFRESHES = 2;
 const MAX_SESSION_ATTEMPTS = 2;
 const MAX_PAGE_ATTEMPTS = 3;
 const REQUEST_TIMEOUT_MS = 30000;
-const SESSION_SETUP_BUDGET_MS = 120000;
+const SESSION_SETUP_BUDGET_MS = 180000;
 const MAX_SCROLL_STEPS = 40;
 const SCROLL_WAIT_MS = 900;
 const MAX_EMPTY_SCROLLS = 3;
@@ -540,9 +537,18 @@ const selectCapture = (captures) => {
     );
 };
 
-const waitForCapture = async (captures, timeoutMs) => {
+const readPageText = async (page) => {
+    try {
+        return await page.evaluate(() => document.body?.innerText?.slice(0, 4000) || '');
+    } catch {
+        return '';
+    }
+};
+
+const waitForCapture = async (captures, timeoutMs, page) => {
     const deadline = Date.now() + timeoutMs;
     let errorSeenAt = 0;
+    let textCheckedAt = 0;
 
     while (Date.now() < deadline) {
         const capture = selectCapture(captures);
@@ -553,21 +559,18 @@ const waitForCapture = async (captures, timeoutMs) => {
         if (!errorSeenAt && captures.some((entry) => entry.payload?.error_code)) errorSeenAt = Date.now();
         if (errorSeenAt && Date.now() - errorSeenAt > 1500) return undefined;
 
+        // A walled IP can show the login page without firing a search XHR. Stop waiting for one.
+        if (page && Date.now() - textCheckedAt > 1500) {
+            textCheckedAt = Date.now();
+            if (isWallText(await readPageText(page))) return undefined;
+        }
+
         await sleep(CAPTURE_POLL_MS);
     }
 
     return undefined;
 };
 
-const readPageText = async (page) => {
-    try {
-        return await page.evaluate(() => document.body?.innerText?.slice(0, 4000) || '');
-    } catch {
-        return '';
-    }
-};
-
-const BLOCKED_PAGE_PATTERN = /captcha|verify you are human|access denied|forbidden|http error 429|request blocked/i;
 const UNSERVICEABLE_PATTERN = /sit tight|coming soon|not serviceable|try again in/i;
 
 const createSessionError = (message, code) => Object.assign(new Error(message), { code });
@@ -580,8 +583,6 @@ const v3EndpointFor = (variant) =>
 const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
     const { browser, context, page } = await launchBrowser({ proxyUrl, variant, location });
     const captures = [];
-    let storeSeen = false;
-    let storeServiceable = false;
     let storeHeaders;
     let usedLocation = location;
 
@@ -589,8 +590,6 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
         page,
         captures,
         onStoreStatus: (serviceable, headers) => {
-            storeSeen = true;
-            if (serviceable) storeServiceable = true;
             if (headers) storeHeaders = headers;
         },
     });
@@ -678,58 +677,12 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
         }
     };
 
-    const waitForStore = async (timeoutMs) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!storeSeen && Date.now() < deadline) await page.waitForTimeout(250);
-    };
-
-    const waitForServiceableStore = async (timeoutMs) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!storeServiceable && Date.now() < deadline) await page.waitForTimeout(250);
-    };
-
-    const homeUrl = variant === 'lite' ? LITE_HOMEPAGE_URL : HOMEPAGE_URL;
     let handedOff = false;
 
     try {
-        let homeLoaded = false;
-        for (let attempt = 1; attempt <= 2 && !homeLoaded; attempt++) {
-            try {
-                await page.goto(homeUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
-                homeLoaded = true;
-            } catch (error) {
-                log.debug(`Storefront attempt ${attempt} failed: ${shortError(error)}`);
-                await sleep(backoffDelay(attempt));
-            }
-        }
-
-        if (homeLoaded) {
-            await waitForStore(STORE_WAIT_MS);
-
-            if (!storeServiceable && !usedLocation) {
-                log.debug('No serviceable Zepto store for this IP; retrying with an Indian delivery location.');
-                usedLocation = FALLBACK_LOCATION;
-                await setLocationCookie(context, usedLocation);
-                storeSeen = false;
-                await page
-                    .goto(homeUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS })
-                    .catch(() => {});
-                await waitForServiceableStore(STORE_WAIT_MS);
-            }
-
-            if (usedLocation && storeSeen && !storeServiceable) {
-                throw createSessionError('Zepto has no serviceable store for this session.', 'UNSERVICEABLE');
-            }
-
-            await sleep(HOME_SETTLE_MS);
-        } else {
-            log.debug(`Could not open the ${variant} storefront; trying the search page directly.`);
-            if (!usedLocation) {
-                usedLocation = FALLBACK_LOCATION;
-                await setLocationCookie(context, usedLocation);
-            }
-        }
-
+        // The search page solves the WAF challenge on its own and resolves the store from the
+        // request IP, so the homepage warm-up is skipped. A store the IP cannot serve shows up
+        // as an unserviceable page, which is retried once with the Indian delivery location.
         for (let attempt = 1; attempt <= 2; attempt++) {
             try {
                 await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
@@ -737,7 +690,7 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
                 log.debug(`Search navigation attempt ${attempt} failed: ${shortError(error)}`);
             }
 
-            const capture = await waitForCapture(captures, CAPTURE_WAIT_MS);
+            const capture = await waitForCapture(captures, CAPTURE_WAIT_MS, page);
             if (capture) {
                 const method = String(capture.method || 'POST').toUpperCase();
                 const headers = sanitizeHeaders(capture.headers, { variant, method });
@@ -776,14 +729,33 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
                     handedOff = true;
                     return recovered;
                 }
+                if (attempt === 1) {
+                    log.debug('Search page asked for a login; reloading once before treating the IP as walled.');
+                    await sleep(1500);
+                    continue;
+                }
                 throw createSessionError(
                     'Zepto is asking this IP to log in before searching. Retry with a residential proxy or a different exit IP.',
                     'LOGIN_REQUIRED',
                 );
             }
-            if (BLOCKED_PAGE_PATTERN.test(pageText)) {
+
+            if (!usedLocation && UNSERVICEABLE_PATTERN.test(pageText)) {
+                log.debug('No serviceable Zepto store for this IP; retrying with an Indian delivery location.');
+                usedLocation = FALLBACK_LOCATION;
+                await setLocationCookie(context, usedLocation);
+                continue;
+            }
+
+            if (isWallText(pageText)) {
+                if (attempt === 1) {
+                    log.debug('Search page returned a challenge page; reloading once.');
+                    await sleep(1500);
+                    continue;
+                }
                 throw createSessionError('Zepto returned a challenge page instead of search results.', 'BLOCKED');
             }
+
             if (attempt === 1) {
                 log.debug('Search page returned no product data; retrying navigation once.');
                 await sleep(2000);
@@ -827,10 +799,15 @@ const setupSessionWithRetry = async ({
                 return session;
             } catch (error) {
                 lastError = error;
-                const noRetry = DETERMINISTIC_SESSION_ERRORS.has(error?.code) ? ' (same IP, no retry)' : '';
+                const walled = isWallError(error?.code);
+                let reason = '';
+                if (walled) reason = ' (login walled IP, trying a new exit IP)';
+                else if (DETERMINISTIC_SESSION_ERRORS.has(error?.code)) reason = ' (same IP, no retry)';
                 log.debug(
-                    `Session setup failed on the ${variant} storefront (attempt ${attempt}/${MAX_SESSION_ATTEMPTS})${noRetry}: ${shortError(error)}`,
+                    `Session setup failed on the ${variant} storefront (attempt ${attempt}/${MAX_SESSION_ATTEMPTS})${reason}: ${shortError(error)}`,
                 );
+                // The wall follows the exit IP, so the other storefront on this IP cannot recover it.
+                if (walled) throw error;
                 if (DETERMINISTIC_SESSION_ERRORS.has(error?.code)) break;
                 if (attempt < MAX_SESSION_ATTEMPTS) await sleep(backoffDelay(attempt, 1200));
             }

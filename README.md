@@ -55,8 +55,9 @@ Zepto resolves the delivery store from the request IP. If no store is serviceabl
 with a Bengaluru delivery location so the run can still return products. Zepto also decides a login
 wall per exit IP, so a walled session is retried on a different IP: an Apify Proxy pool (the default)
 returns a new IP for each attempt, while the Actor falls back from its own IP to Apify Indian
-residential proxies when no proxy is configured. A fixed custom proxy URL is used as-is. The
-`store_id` field records which store supplied each row.
+residential proxies when no proxy is configured. A walled IP is not retried on the other storefront,
+because the wall follows the IP. A fixed custom proxy URL is used as-is. The `store_id` field records
+which store supplied each row.
 
 ## Input Parameters
 
@@ -210,10 +211,10 @@ This is a real row from a `Chocolate` run. Values differ by product and store.
   Data already saved stays in the dataset.
 - A rejected session is rebuilt and the page is retried before the fallback is used.
 - If the main search endpoint rejects a page, the Actor retries it through the older v3 endpoint.
-- If the main storefront asks for a login, the Actor switches to Zepto's lighter storefront and
-  continues. If both storefronts refuse, it retries on a new exit IP: up to three Apify Proxy IPs for
-  the default residential configuration, or Apify residential proxies when no proxy is set.
-  Zepto decides the login wall per exit IP.
+- If the main storefront asks for a login, the Actor moves to a new exit IP instead of trying the
+  lighter storefront on the same IP, because the wall follows the IP. It tries up to four Apify Proxy
+  IPs for the default residential configuration, or Apify residential proxies when no proxy is set.
+  The lighter storefront is used when the main storefront fails without a login wall.
 
 ## Tips for best results
 
@@ -236,10 +237,10 @@ This is a real row from a `Chocolate` run. Values differ by product and store.
   different prices for the same product. `store_id` shows which store was used.
 - Result counts depend on the query. A run can stop at `results_wanted`, `max_pages`, the end of the
   results, or a session failure, so fewer rows may be returned.
-- Zepto may ask an IP to log in before searching. The Actor tries the older v3 search endpoint, the
-  lighter storefront, and up to three exit IPs from the configured proxy pool (Apify residential by
-  default), or Apify residential proxies when no proxy is configured. When every exit IP is walled,
-  the run fails with the login message instead of returning an empty dataset.
+- Zepto may ask an IP to log in before searching. The Actor tries the older v3 search endpoint and
+  moves to a new exit IP: up to four Apify Proxy IPs for the default residential configuration, or
+  Apify residential proxies when no proxy is set. When every exit IP is walled, the run fails with
+  the login message instead of returning an empty dataset.
 - Residential proxy traffic is billed by Apify. Set `proxyConfiguration.useApifyProxy` to `false` to
   run from the Actor IP for free, at the cost of more login walls.
 - Prices are in INR and change between runs.
@@ -287,9 +288,9 @@ Yes. Create an Apify schedule with the same input and compare datasets over time
 
 ### What happens if a request is blocked?
 
-The Actor retries, rebuilds the session when needed, switches to Zepto's lighter storefront if the
-main one asks for a login, and falls back to reading the rendered results page. If nothing can be
-collected, the run fails with a clear message instead of saving an empty dataset.
+The Actor retries, rebuilds the session when needed, rotates the exit IP when the login wall follows
+the IP, and falls back to reading the rendered results page. If nothing can be collected, the run
+fails with a clear message instead of saving an empty dataset.
 
 ### Is it legal to collect Zepto data?
 
