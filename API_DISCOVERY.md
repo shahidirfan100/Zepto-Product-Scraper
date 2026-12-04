@@ -212,6 +212,35 @@ connection resets.
   `LOGIN_REQUIRED` on the direct IP for both storefronts; one was a datacenter proxy that never
   rendered the storefront (`Search page returned no product data`). No run failed after a session had
   been captured.
+- 2026-12-04: cold HTTP probes to `https://www.zepto.com/search?query=Chocolate` and the federator
+  API both returned HTTP 202 with `x-amzn-waf-action: challenge` and an empty body. Symptom: no data
+  without a browser. Cause: WAF challenge; confirmed again today, so the browser-captured session is
+  still the only evidence-backed source. Fix: none needed to the request contract; kept the browser
+  replay path and recorded the probe as the reason a standalone HTTP client cannot replace it. Check:
+  `isWallText` and the capture listeners are covered by `test/session-routes.test.js`.
+- 2026-12-04: setup could report `Search page returned no product data` when an unrelated XHR
+  returned any `error_code` before the real search XHR. Cause: `waitForCapture` started its 1.5 s
+  abort timer on every error code, so a slow-but-valid capture was cut short. Fix: the timer now
+  starts only on `LOGIN_REQUIRED`, which is the documented warm-up/wall signal. Check:
+  `isWarmupLoginError` unit test asserts that other error codes do not trigger the abort.
+- 2026-12-04: a `429` with a `Retry-After` header was retried on the actor's own fixed backoff.
+  Cause: the header was never read from the in-page response. Fix: `Retry-After` seconds are parsed
+  and used for the transient page wait, capped at `MAX_RETRY_DELAY_MS` (8 s). Check:
+  `parseRetryAfter` unit test covers numeric, capped, zero, and malformed values.
+- 2026-12-04: one malformed product could abort a whole page before any batch was pushed. Cause:
+  `mapProductItem` ran outside a per-item guard. Fix: the mapping is wrapped in `try/catch`; a bad
+  item is warned and skipped. Check: lint passes and the batch test input still returns products.
+- 2026-12-04: setup could outlive the shared 180 s budget when a navigation finished near the
+  deadline. Cause: `waitForCapture` used the full 20 s wait regardless of time left. Fix: the wait is
+  now clamped to the remaining budget with a 1 s floor. Check: session budget is still checked before
+  every variant/attempt in `setupSessionWithRetry`.
+- 2026-12-04, verification: `npm start` could not complete on this machine (no valid Apify Proxy
+  password, pinned Firefox build missing), so verification moved to the Apify cloud. Push of build
+  `1.0.22` (actor `5hYmprzeTSnceJWSE`) succeeded. Two cloud runs on that build both returned
+  `SUCCEEDED` with 20 products: run `xeb2jjYFBDgPBAnZf` with the local test input
+  (`query=Chocolate`, `results_wanted=20`) in 38 s, and run `8jsWIlEjgAz1Iw7Ew` with empty input in
+  46 s, which confirms the schema default resolves a search. Check: dataset counts 20 and 20 in
+  datasets `eGDR26W9TZ39TLjEO` and `IzuoSgmiwGYuFbeMH`.
 
 ## Diagnostics when a run fails
 
@@ -270,7 +299,14 @@ changed payload shape and stops descending once it matches a product node.
 ## Rejected candidates
 
 - Cold HTTP to the search API without a browser session: `202` challenge. The WAF needs a real
-  browser to solve its challenge.
+  browser to solve its challenge. Re-probed on 2026-12-04 on both `www.zepto.com` and
+  `bff-gateway.zepto.com`: still `202`, empty body, `x-amzn-waf-action: challenge`.
+- Replacing the in-page `fetch` with a standalone HTTP client (impit or got-scraping) and building a
+  TLS-profile matrix: not applicable. There is no standalone HTTP client in the actor to replace,
+  and a cold client cannot reach the payload before the WAF is solved. Profiles `chrome` and
+  `firefox` are documented for impit, but neither is evidence that it can answer this challenge, so
+  claiming a winning row would be invented. The actor keeps one browser session per run and replays
+  pages through that page's own `fetch`.
 - Search page HTML without JavaScript: the SPA shell only, no product data.
 - `_next/data` route: no build data is exposed for these pages.
 - `www.zeptonow.com`, `shop.zeptonow.com`, `bff-gateway.zeptonow.com` at the root: same WAF

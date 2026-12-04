@@ -9,6 +9,18 @@ export const isWallText = (text) =>
         text || '',
     );
 
+// A warm-up XHR can answer LOGIN_REQUIRED while the real search XHR is still arriving.
+// Other error codes are unrelated and must not cut the capture wait short.
+export const isWarmupLoginError = (captures) =>
+    (captures || []).some((entry) => entry?.payload?.error_code === 'LOGIN_REQUIRED');
+
+// Retry-After is in seconds when numeric. Cap it so one slow server cannot stall the page loop.
+export const parseRetryAfter = (value, maxMs) => {
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+    return Math.min(Math.floor(seconds * 1000), maxMs);
+};
+
 const residentialRoutes = (count) =>
     Array.from({ length: count }, (_, index) => ({ kind: 'residential', attempt: index + 1 }));
 

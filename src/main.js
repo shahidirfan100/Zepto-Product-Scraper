@@ -1,7 +1,7 @@
 import { Actor, log } from 'apify';
 import { firefox } from 'playwright';
 
-import { buildSessionRoutes, isWallError, isWallText } from './session-routes.js';
+import { buildSessionRoutes, isWallError, isWallText, isWarmupLoginError, parseRetryAfter } from './session-routes.js';
 
 // When a run fails, read API_DISCOVERY.md before changing request code. It records the live session flow.
 const DEFAULT_SEARCH_URL = 'https://www.zepto.com/search?query=Chocolate';
@@ -39,6 +39,7 @@ const SESSION_SETUP_BUDGET_MS = 180000;
 const MAX_SCROLL_STEPS = 40;
 const SCROLL_WAIT_MS = 900;
 const MAX_EMPTY_SCROLLS = 3;
+const MAX_RETRY_DELAY_MS = 8000;
 
 // Zepto resolves the delivery store from the exit IP. Datacenter IPs often get no store
 // (or a login wall), so this Indian location is used only after the natural attempt fails.
@@ -55,7 +56,7 @@ const sleep = (ms) =>
 const backoffDelay = (attempt, baseMs = 900) => {
     const exponential = baseMs * 2 ** (attempt - 1);
     const jitter = Math.floor(Math.random() * 350);
-    return Math.min(exponential + jitter, 8000);
+    return Math.min(exponential + jitter, MAX_RETRY_DELAY_MS);
 };
 
 const normalizeString = (value) => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
@@ -377,6 +378,7 @@ const fetchInBrowser = async ({ page, headers, request }) => {
                         return {
                             status: response.status,
                             waf: response.headers.get('x-amzn-waf-action') || '',
+                            retryAfter: response.headers.get('retry-after') || '',
                             text: await response.text(),
                         };
                     } catch (error) {
@@ -555,8 +557,8 @@ const waitForCapture = async (captures, timeoutMs, page) => {
         if (capture) return capture;
 
         // A guest session that is still warming up answers with LOGIN_REQUIRED.
-        // Retry navigation after a short grace period instead of waiting out the full timeout.
-        if (!errorSeenAt && captures.some((entry) => entry.payload?.error_code)) errorSeenAt = Date.now();
+        // Other XHR errors are unrelated and must not cut this wait short.
+        if (!errorSeenAt && isWarmupLoginError(captures)) errorSeenAt = Date.now();
         if (errorSeenAt && Date.now() - errorSeenAt > 1500) return undefined;
 
         // A walled IP can show the login page without firing a search XHR. Stop waiting for one.
@@ -580,7 +582,7 @@ const v3EndpointFor = (variant) =>
         ? 'https://bff-gateway.zeptonow.com/user-search-service/api/v3/search'
         : 'https://bff-gateway.zepto.com/user-search-service/api/v3/search';
 
-const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
+const captureSession = async ({ searchUrl, proxyUrl, variant, location, deadline = Date.now() + CAPTURE_WAIT_MS }) => {
     const { browser, context, page } = await launchBrowser({ proxyUrl, variant, location });
     const captures = [];
     let storeHeaders;
@@ -690,7 +692,8 @@ const captureSession = async ({ searchUrl, proxyUrl, variant, location }) => {
                 log.debug(`Search navigation attempt ${attempt} failed: ${shortError(error)}`);
             }
 
-            const capture = await waitForCapture(captures, CAPTURE_WAIT_MS, page);
+            const remaining = Math.max(1000, deadline - Date.now());
+            const capture = await waitForCapture(captures, Math.min(CAPTURE_WAIT_MS, remaining), page);
             if (capture) {
                 const method = String(capture.method || 'POST').toUpperCase();
                 const headers = sanitizeHeaders(capture.headers, { variant, method });
@@ -790,7 +793,7 @@ const setupSessionWithRetry = async ({
 
             const variantUrl = variant === 'lite' ? buildVariantSearchUrl(query, 'lite') : searchUrl;
             try {
-                const session = await captureSession({ searchUrl: variantUrl, proxyUrl, variant, location });
+                const session = await captureSession({ searchUrl: variantUrl, proxyUrl, variant, location, deadline });
                 if (session.productCount === 0 && Number(session.payload?.totalProductCount) > 0) {
                     log.debug(`Captured page 0 was empty on the ${variant} storefront; retrying session setup.`);
                     await closeSession(session);
@@ -929,7 +932,7 @@ const sendPageRequest = async ({ state, request, pageNumber }) => {
 
     if (kind !== 'ok') {
         log.debug(`Page ${pageNumber} browser fetch: HTTP ${response.status} (${kind}).`);
-        return { kind, status: response.status };
+        return { kind, status: response.status, retryAfter: response.retryAfter };
     }
 
     const payload = parseJson(response.text);
@@ -1061,7 +1064,13 @@ const emitProducts = async ({ state, payload, pageNumber, query }) => {
         const id = productId(item);
         if (!id || state.hasSeen(id)) continue;
 
-        const mapped = mapProductItem({ item, searchQuery: query, pageNumber });
+        let mapped;
+        try {
+            mapped = mapProductItem({ item, searchQuery: query, pageNumber });
+        } catch (error) {
+            log.warning(`Skipped a malformed product on page ${pageNumber}: ${shortError(error)}`);
+            continue;
+        }
         if (Object.keys(mapped).length === 0) continue;
 
         state.markSeen(id);
@@ -1107,7 +1116,8 @@ const fetchPageWithRecovery = async ({ state, query, pageNumber, searchUrl }) =>
                 log.warning(
                     `Temporary failure on page ${pageNumber} (attempt ${transientAttempts}/${MAX_PAGE_ATTEMPTS}); retrying.`,
                 );
-                await sleep(backoffDelay(transientAttempts));
+                const retryAfter = parseRetryAfter(result.retryAfter, MAX_RETRY_DELAY_MS);
+                await sleep(retryAfter || backoffDelay(transientAttempts));
                 continue;
             }
 

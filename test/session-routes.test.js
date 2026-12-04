@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildSessionRoutes, isWallError, isWallText, MAX_EXIT_ATTEMPTS } from '../src/session-routes.js';
+import {
+    buildSessionRoutes,
+    isWallError,
+    isWallText,
+    isWarmupLoginError,
+    MAX_EXIT_ATTEMPTS,
+    parseRetryAfter,
+} from '../src/session-routes.js';
 
 test('a fixed proxy URL is used as-is, even when rotating would help', () => {
     assert.deepEqual(buildSessionRoutes({ hasProxy: true }), [{ kind: 'proxy', attempt: 1 }]);
@@ -39,4 +46,19 @@ test('a wall page is detected from its text before the capture timeout', () => {
     assert.equal(isWallText('Verify you are human'), true);
     assert.equal(isWallText('Showing results for "chocolate"'), false);
     assert.equal(isWallText(''), false);
+});
+
+test('only a login error cuts the capture wait short', () => {
+    assert.equal(isWarmupLoginError([{ payload: { error_code: 'LOGIN_REQUIRED' } }]), true);
+    assert.equal(isWarmupLoginError([{ payload: { error_code: 'SOMETHING_ELSE' } }]), false);
+    assert.equal(isWarmupLoginError([{ payload: {} }]), false);
+    assert.equal(isWarmupLoginError([]), false);
+});
+
+test('Retry-After seconds are honored and capped', () => {
+    assert.equal(parseRetryAfter('2', 8000), 2000);
+    assert.equal(parseRetryAfter('30', 8000), 8000);
+    assert.equal(parseRetryAfter('0', 8000), 0);
+    assert.equal(parseRetryAfter('nope', 8000), 0);
+    assert.equal(parseRetryAfter(undefined, 8000), 0);
 });
