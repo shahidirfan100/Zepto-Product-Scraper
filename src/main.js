@@ -1,6 +1,7 @@
 import { Actor, log } from 'apify';
 import { firefox } from 'playwright';
 
+import { nextPageNumber } from './pagination.js';
 import { buildSessionRoutes, isWallError, isWallText, isWarmupLoginError, parseRetryAfter } from './session-routes.js';
 
 // When a run fails, read API_DISCOVERY.md before changing request code. It records the live session flow.
@@ -1271,8 +1272,7 @@ try {
     state.pagesProcessed = 1;
 
     let reachedEnd = Boolean(state.session.payload?.hasReachedEnd);
-    const firstNext = Number(state.session.payload?.nextPageParams?.pageNumber);
-    let nextPage = Number.isFinite(firstNext) ? firstNext : state.session.pageNumber + 1;
+    let nextPage = nextPageNumber(state.session.payload?.nextPageParams?.pageNumber, state.session.pageNumber);
     let useBrowser = false;
     let emptyPages = 0;
 
@@ -1298,8 +1298,7 @@ try {
             state.pagesProcessed++;
             reachedEnd = Boolean(result.payload?.hasReachedEnd);
 
-            const candidate = Number(result.payload?.nextPageParams?.pageNumber);
-            nextPage = Number.isFinite(candidate) ? candidate : nextPage + 1;
+            nextPage = nextPageNumber(result.payload?.nextPageParams?.pageNumber, nextPage);
 
             if (saved === 0) {
                 emptyPages++;
